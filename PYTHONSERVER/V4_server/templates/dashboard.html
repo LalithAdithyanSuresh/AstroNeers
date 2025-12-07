@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Rover Mission Control</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.0.1/socket.io.js"></script>
+    <script src="https://cdn.plot.ly/plotly-2.24.1.min.js"></script>
+    <style>
+        body { margin: 0; padding: 0; background-color: #121212; color: #e0e0e0; font-family: 'Consolas', monospace; height: 100vh; overflow: hidden; }
+        
+        /* Main Grid Layout */
+        .grid-container {
+            display: grid;
+            grid-template-columns: 2fr 1fr;
+            grid-template-rows: 1fr 1fr;
+            height: 100vh; gap: 10px; padding: 10px; box-sizing: border-box;
+        }
+
+        .panel {
+            background: #1e1e1e; border: 1px solid #333; border-radius: 8px;
+            overflow: hidden; position: relative; display: flex; flex-direction: column;
+        }
+
+        .panel-header {
+            background: #252526; padding: 5px 10px; font-weight: bold;
+            border-bottom: 1px solid #333; color: #00bcd4;
+            display: flex; justify-content: space-between; align-items: center;
+        }
+
+        /* --- CAMERA STYLES --- */
+        #camera-panel { grid-column: 1 / 2; grid-row: 1 / 2; }
+        .view-mode { flex-grow: 1; overflow: hidden; display: flex; flex-direction: column; padding: 10px; position: relative; }
+        
+        #single-view-controls { margin-bottom: 10px; text-align: center; }
+        select { background: #333; color: #fff; border: 1px solid #555; padding: 5px; border-radius: 4px; font-family: inherit; }
+        
+        #camera-wrapper {
+            position: relative; width: 100%; height: 100%;
+            display: flex; justify-content: center; align-items: center; overflow: hidden;
+        }
+
+        #camera-feed-single {
+            max-width: 100%; max-height: 100%; object-fit: contain; display: block;
+        }
+
+        #overlay-canvas {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none;
+        }
+
+        #grid-view-container { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px; height: 100%; }
+        .grid-cam-item { position: relative; background: #000; border: 1px solid #444; display: flex; align-items: center; justify-content: center; }
+        .grid-cam-item img { width: 100%; height: 100%; object-fit: cover; }
+        
+        /* Buttons */
+        .tabs button { background: #333; border: none; color: #aaa; padding: 4px 12px; margin-left: 5px; cursor: pointer; border-radius: 4px; }
+        .tabs button.active { background: #00bcd4; color: #121212; font-weight: bold; }
+
+        /* Other Panels */
+        #lidar-panel { grid-column: 1 / 2; grid-row: 2 / 3; }
+        #lidar-graph { width: 100%; height: 100%; }
+        
+        #telemetry-panel { grid-column: 2 / 3; grid-row: 1 / 2; padding: 10px; }
+        .telemetry-item { margin-bottom: 15px; padding: 10px; background: #2d2d2d; border-radius: 4px; }
+        .telemetry-val { font-size: 1.4em; font-weight: bold; color: #4caf50; float: right; }
+
+        #status-panel { grid-column: 2 / 3; grid-row: 2 / 3; padding: 10px; overflow-y: auto; }
+        .status-row { display: flex; justify-content: space-between; background: #2d2d2d; padding: 10px; margin-bottom: 8px; border-left: 4px solid #555; }
+        .status-row.active { border-left-color: #4caf50; }
+        .status-bw { font-family: monospace; color: #aaa; }
+
+    </style>
+</head>
+<body>
+
+<div class="grid-container">
+    <div id="camera-panel" class="panel">
+        <div class="panel-header">
+            LIVE FEED
+            <div class="tabs">
+                <button id="btn-single" class="active" onclick="switchTab('single')">Single</button>
+                <button id="btn-grid" onclick="switchTab('grid')">Grid</button>
+            </div>
+        </div>
+        
+        <div id="single-view" class="view-mode">
+            <div id="single-view-controls">
+                <select id="camera-select" onchange="changeSingleCamera()">
+                    <option value="" disabled selected>Waiting...</option>
+                </select>
+            </div>
+            <div id="camera-wrapper">
+                <img id="camera-feed-single" src="" alt="No Signal" />
+                <canvas id="overlay-canvas"></canvas>
+            </div>
+        </div>
+
+        <div id="grid-view" class="view-mode" style="display: none;">
+            <div id="grid-view-container"></div>
+        </div>
+    </div>
+
+    <div id="lidar-panel" class="panel">
+        <div class="panel-header">LIDAR (LOCAL 3D)</div>
+        <div id="lidar-graph"></div>
+    </div>
+
+    <div id="telemetry-panel" class="panel">
+        <div class="panel-header">TELEMETRY</div>
+        <div class="telemetry-item">SPEED <span id="speed" class="telemetry-val">0</span></div>
+        <div class="telemetry-item">STEER <span id="steer" class="telemetry-val">0</span></div>
+        <div class="telemetry-item">FL RPM <span id="rpm-fl" class="telemetry-val">0</span></div>
+        <div class="telemetry-item">FR RPM <span id="rpm-fr" class="telemetry-val">0</span></div>
+        <div class="telemetry-item">ACCEL X <span id="acc-x" class="telemetry-val">0</span></div>
+    </div>
+
+    <div id="status-panel" class="panel">
+        <div class="panel-header">STATUS & BANDWIDTH</div>
+        <div id="stat-cam" class="status-row"><div>CAMERA</div><span id="bw-cam" class="status-bw">0 KB/s</span></div>
+        <div id="stat-lidar" class="status-row"><div>LIDAR</div><span id="bw-lidar" class="status-bw">0 KB/s</span></div>
+        <div id="stat-tel" class="status-row"><div>TELEMETRY</div><span id="bw-tel" class="status-bw">0 KB/s</span></div>
+        <div id="stat-rocks" class="status-row"><div>ROCKS</div><span id="bw-rocks" class="status-bw">0 KB/s</span></div>
+    </div>
+</div>
+
+<script>
+    const socket = io();
+    const bytesTracker = { cam: 0, lidar: 0, tel: 0, rocks: 0 };
+    
+    // Config
+    const UNITY_WIDTH = 640; 
+    const UNITY_HEIGHT = 480;
+    
+    // --- STATE ---
+    let currentView = 'single';
+    let selectedCamId = null;
+    const knownCameras = new Set();
+
+    // --- BANDWIDTH UI ---
+    setInterval(() => {
+        ['cam', 'lidar', 'tel', 'rocks'].forEach(id => {
+            const kb = (bytesTracker[id] / 1024).toFixed(1);
+            const el = document.getElementById(`stat-${id}`);
+            document.getElementById(`bw-${id}`).innerText = `${kb} KB/s`;
+            el.className = `status-row ${bytesTracker[id] > 0 ? 'active' : ''}`;
+            bytesTracker[id] = 0; 
+        });
+    }, 1000);
+
+    // --- TABS & LAYOUT ---
+    function switchTab(mode) {
+        currentView = mode;
+        document.getElementById('single-view').style.display = mode=='single'?'flex':'none';
+        document.getElementById('grid-view').style.display = mode=='grid'?'flex':'none';
+        document.getElementById('btn-single').className = mode=='single'?'active':'';
+        document.getElementById('btn-grid').className = mode=='grid'?'active':'';
+    }
+
+    function changeSingleCamera() {
+        selectedCamId = parseInt(document.getElementById('camera-select').value);
+        const canvas = document.getElementById('overlay-canvas');
+        const ctx = canvas.getContext('2d');
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+
+    // --- CAMERA ---
+    socket.on('video_frame', (data) => {
+        bytesTracker.cam += data.image.length;
+        if(!knownCameras.has(data.cam_id)) {
+            knownCameras.add(data.cam_id);
+            const opt = document.createElement('option');
+            opt.value = data.cam_id; opt.text = `Cam ${data.cam_id}`;
+            document.getElementById('camera-select').appendChild(opt);
+            if(selectedCamId === null) selectedCamId = data.cam_id;
+            
+            const div = document.createElement('div');
+            div.className = 'grid-cam-item';
+            div.innerHTML = `<img id="grid-img-${data.cam_id}" src="">`;
+            document.getElementById('grid-view-container').appendChild(div);
+        }
+        
+        const src = `data:image/jpeg;base64,${data.image}`;
+        if(currentView === 'single' && selectedCamId == data.cam_id) 
+            document.getElementById('camera-feed-single').src = src;
+        const gridImg = document.getElementById(`grid-img-${data.cam_id}`);
+        if(gridImg) gridImg.src = src;
+    });
+
+    // --- ROCK OVERLAY (FIXED MATH) ---
+    const canvas = document.getElementById('overlay-canvas');
+    const ctx = canvas.getContext('2d');
+
+    socket.on('rocks_update', (data) => {
+        bytesTracker.rocks += JSON.stringify(data).length;
+        
+        if(currentView !== 'single') return;
+
+        const camData = data.cameras.find(c => c.id == selectedCamId);
+        if(!camData) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            return;
+        }
+
+        const img = document.getElementById('camera-feed-single');
+        // Match canvas size to displayed image size
+        if (img.clientWidth > 0 && img.clientHeight > 0) {
+            canvas.width = img.clientWidth;
+            canvas.height = img.clientHeight;
+        }
+
+        const scaleX = canvas.width / UNITY_WIDTH;
+        const scaleY = canvas.height / UNITY_HEIGHT;
+
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        
+        ctx.strokeStyle = '#00FF00'; 
+        ctx.lineWidth = 2;
+        ctx.font = "bold 14px Arial";
+        ctx.fillStyle = "#00FF00";
+
+        if (camData.boxes.length > 0) {
+            camData.boxes.forEach(box => {
+                // box = [x, y, w, h] from Unity (Bottom-Left Origin)
+                
+                // 1. Scale coordinates
+                let x = box[0] * scaleX;
+                let w = box[2] * scaleX;
+                let h = box[3] * scaleY;
+
+                // 2. Y INVERSION FIX:
+                // Unity Y=0 is Bottom. Canvas Y=0 is Top.
+                // Box Y in Unity is the BOTTOM edge.
+                // We need the TOP edge in Canvas coords.
+                // Unity Top Edge = box.y + box.h
+                // Canvas Y = Total Height - Unity Top Edge
+                
+                let unityTopY = box[1] + box[3]; 
+                let y = (UNITY_HEIGHT - unityTopY) * scaleY; 
+
+                ctx.strokeRect(x, y, w, h);
+                ctx.fillText("ROCK", x, y - 5);
+            });
+        }
+    });
+
+    // --- TELEMETRY ---
+    socket.on('telemetry_update', (data) => {
+        bytesTracker.tel += JSON.stringify(data).length;
+        document.getElementById('speed').innerText = data.speed_kmh;
+        document.getElementById('steer').innerText = data.steering_angle;
+        document.getElementById('rpm-fl').innerText = data.wheels.fl_rpm;
+        document.getElementById('rpm-fr').innerText = data.wheels.fr_rpm;
+        document.getElementById('acc-x').innerText = data.imu.acc_x;
+    });
+
+    // --- LIDAR ---
+    const layout = {
+        margin: { t: 0, b: 0, l: 0, r: 0 },
+        paper_bgcolor: '#1e1e1e', plot_bgcolor: '#1e1e1e',
+        scene: {
+            xaxis: { range: [-30, 30], color: '#555' },
+            yaxis: { range: [-30, 30], color: '#555' }, 
+            zaxis: { range: [-10, 10], color: '#555' },
+            aspectmode: 'cube',
+            camera: { eye: { x: 0, y: -1.5, z: 1.5 } }
+        },
+        showlegend: false
+    };
+    Plotly.newPlot('lidar-graph', [{
+        type: 'scatter3d', mode: 'markers', x: [0], y: [0], z: [0],
+        marker: { size: 2, color: 'red' }
+    }], layout);
+
+    socket.on('lidar_update', (data) => {
+        bytesTracker.lidar += JSON.stringify(data).length;
+        const x=[], y=[], z=[];
+        data.points.forEach(p => { x.push(p[0]); y.push(p[2]); z.push(p[1]); });
+        x.push(0); y.push(0); z.push(0); 
+        
+        Plotly.react('lidar-graph', [{
+            type: 'scatter3d', mode: 'markers', x:x, y:y, z:z,
+            marker: {size: [2], color: ['#00bcd4']}
+        }], layout);
+    });
+
+</script>
+</body>
+</html>
